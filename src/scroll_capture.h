@@ -183,17 +183,18 @@ public:
 
         Gdiplus::Rect rc(0, 0, m_width, m_height);
         Gdiplus::BitmapData bd = {};
-        if (bmp->LockBits(&rc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-            auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
-            for (int y = 0; y < m_height; ++y) {
-                auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
-                const uint32_t* srcRow = m_pixels.data() + static_cast<size_t>(y) * m_width;
-                for (int x = 0; x < m_width; ++x) {
-                    dstRow[x] = srcRow[x] | 0xFF000000u;
-                }
-            }
-            bmp->UnlockBits(&bd);
+        if (bmp->LockBits(&rc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+            return nullptr;
         }
+        auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+        for (int y = 0; y < m_height; ++y) {
+            auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
+            const uint32_t* srcRow = m_pixels.data() + static_cast<size_t>(y) * m_width;
+            for (int x = 0; x < m_width; ++x) {
+                dstRow[x] = srcRow[x] | 0xFF000000u;
+            }
+        }
+        if (bmp->UnlockBits(&bd) != Gdiplus::Ok) return nullptr;
         return bmp;
     }
 
@@ -702,9 +703,11 @@ private:
         int h = RectHeight(m_rect);
 
         HDC hScreen = GetDC(nullptr);
-        BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
+        if (!hScreen) return StitchResult::MatchFailed;
+        BOOL captured = BitBlt(m_capDC, 0, 0, w, h, hScreen, m_rect.left, m_rect.top, SRCCOPY);
         GdiFlush();
         ReleaseDC(nullptr, hScreen);
+        if (!captured) return StitchResult::MatchFailed;
 
         size_t cnt = static_cast<size_t>(w) * h;
         auto* raw = static_cast<uint32_t*>(m_capBits);
@@ -731,7 +734,7 @@ private:
             m_statusNote = L"已达上限，请保存/复制";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MatchFailed) {
-            m_statusNote = L"滚动过快，请慢一点";
+            m_statusNote = L"拼接失败，请向上滚回上一段";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         }
         return res;
@@ -760,8 +763,14 @@ private:
     }
 
     void PerformAutoScrollStep() {
+        if (!m_autoScroll) return;
         // 先抓取当前画面（承接上一次滚轮后的稳定帧）
         StitchResult res = CaptureAndStitchOnce();
+        if (res == StitchResult::MatchFailed) {
+            m_statusNote = L"拼接失败，请向上滚回上一段";
+            StopAutoScroll();
+            return;
+        }
         if (res == StitchResult::MaxHeightReached) {
             return;
         }
@@ -796,25 +805,32 @@ private:
     void FinishCopy() {
         StopAutoScroll();
         auto bmp = m_stitcher.BuildBitmap();
-        HWND owner = m_barWnd;
-        if (bmp) {
-            bool ok = CopyGdipBitmapToClipboard(owner, bmp.get());
-            if (!ok) {
-                // 超大图剪贴板分配失败时，引导直接保存文件
-                SetWindowPos(m_barWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                SaveGdipBitmapWithDialog(owner, bmp.get());
-            }
+        if (!bmp) {
+            m_statusNote = L"长图生成失败，可重试";
+            if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+            return;
         }
-        Close();
+        if (CopyGdipBitmapToClipboard(m_barWnd, bmp.get())) {
+            Close();
+            return;
+        }
+        m_statusNote = L"复制失败，可重试或保存";
+        if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
+        SaveBitmap(bmp.get());
     }
 
     void FinishSave() {
         StopAutoScroll();
         auto bmp = m_stitcher.BuildBitmap();
         if (!bmp) {
-            Close();
+            m_statusNote = L"长图生成失败，可重试";
+            if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
             return;
         }
+        SaveBitmap(bmp.get());
+    }
+
+    void SaveBitmap(Gdiplus::Bitmap* bmp) {
         // 隐藏边框与预览避免干扰保存对话框
         for (int i = 0; i < 4; ++i) {
             if (m_borderWnds[i]) ShowWindow(m_borderWnds[i], SW_HIDE);
@@ -822,7 +838,10 @@ private:
         if (m_previewWnd) ShowWindow(m_previewWnd, SW_HIDE);
         SetWindowPos(m_barWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-        bool saved = SaveGdipBitmapWithDialog(m_barWnd, bmp.get());
+        m_saveDialogOpen = true;
+        bool saved = SaveGdipBitmapWithDialog(m_barWnd, bmp);
+        m_saveDialogOpen = false;
+        if (!m_barWnd) return;
         if (saved) {
             Close();
         } else {
@@ -1143,6 +1162,7 @@ private:
             }
 
             case WM_TIMER: {
+                if (m_saveDialogOpen) return 0;
                 if (wParam == TIMER_INIT_CAPTURE) {
                     KillTimer(m_barWnd, TIMER_INIT_CAPTURE);
                     CaptureAndStitchOnce();
@@ -1205,6 +1225,7 @@ private:
     int m_hoverBtn = -1;
     bool m_trackingMouse = false;
     bool m_autoScroll = false;
+    bool m_saveDialogOpen = false;
     int m_noChangeCount = 0;
     int m_flashTicks = 0;
     std::wstring m_statusNote;

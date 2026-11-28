@@ -437,10 +437,13 @@ private:
             return;
         }
         auto bmp = RenderFinalBitmap(m_screen, m_selRect, m_annotations);
-        if (bmp) {
-            CopyGdipBitmapToClipboard(m_hwnd, bmp.get());
+        if (bmp && CopyGdipBitmapToClipboard(m_hwnd, bmp.get())) {
+            Close();
+            return;
         }
-        Close();
+        m_toastText = L"复制失败，可重试或按 Ctrl+S 保存";
+        SetTimer(m_hwnd, 2, 2500, nullptr);
+        Redraw();
     }
 
     void ActionSaveAndFinish() {

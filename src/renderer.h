@@ -214,19 +214,20 @@ inline std::unique_ptr<Gdiplus::Bitmap> RenderFinalBitmap(
     // 直接拷贝选区原图像素（比 GDI BitBlt 更快更精准）
     Gdiplus::Rect lockRc(0, 0, w, h);
     Gdiplus::BitmapData bd = {};
-    if (bmp->LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-        auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
-        for (int y = 0; y < h; ++y) {
-            int sy = (std::max)(0, (std::min)(static_cast<int>(selRect.top) + y, screen.vh - 1));
-            auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
-            const uint32_t* srcRow = &screen.pixels[static_cast<size_t>(sy) * screen.vw];
-            for (int x = 0; x < w; ++x) {
-                int sx = (std::max)(0, (std::min)(static_cast<int>(selRect.left) + x, screen.vw - 1));
-                dstRow[x] = srcRow[sx] | 0xFF000000u;
-            }
-        }
-        bmp->UnlockBits(&bd);
+    if (bmp->LockBits(&lockRc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return nullptr;
     }
+    auto* dstBase = static_cast<uint8_t*>(bd.Scan0);
+    for (int y = 0; y < h; ++y) {
+        int sy = (std::max)(0, (std::min)(static_cast<int>(selRect.top) + y, screen.vh - 1));
+        auto* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * bd.Stride);
+        const uint32_t* srcRow = &screen.pixels[static_cast<size_t>(sy) * screen.vw];
+        for (int x = 0; x < w; ++x) {
+            int sx = (std::max)(0, (std::min)(static_cast<int>(selRect.left) + x, screen.vw - 1));
+            dstRow[x] = srcRow[sx] | 0xFF000000u;
+        }
+    }
+    if (bmp->UnlockBits(&bd) != Gdiplus::Ok) return nullptr;
 
     // 叠加全部标注（自动裁剪在选区范围内）
     Gdiplus::Graphics g(bmp.get());

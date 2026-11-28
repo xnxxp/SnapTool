@@ -284,6 +284,11 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     }
 
     auto* dst = static_cast<uint8_t*>(GlobalLock(hMem));
+    if (!dst) {
+        GlobalFree(hMem);
+        bmp->UnlockBits(&bd);
+        return false;
+    }
     auto* hdr = reinterpret_cast<BITMAPINFOHEADER*>(dst);
     memset(hdr, 0, sizeof(BITMAPINFOHEADER));
     hdr->biSize = sizeof(BITMAPINFOHEADER);
@@ -315,8 +320,7 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
         GlobalFree(hMem);
         return false;
     }
-    EmptyClipboard();
-    if (!SetClipboardData(CF_DIB, hMem)) {
+    if (!EmptyClipboard() || !SetClipboardData(CF_DIB, hMem)) {
         GlobalFree(hMem);
         CloseClipboard();
         return false;
