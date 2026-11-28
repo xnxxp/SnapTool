@@ -3,6 +3,7 @@
 #include "common.h"
 #include "renderer.h"
 #include "pin_window.h"
+#include <new>
 
 namespace snap {
 
@@ -21,23 +22,34 @@ enum class StitchResult {
 class ScrollStitcher {
 public:
     static constexpr int kMaxHeight = 25000;
+    static constexpr uint64_t kPixelBudget = 256ull * 1024 * 1024;
 
-    void Reset(int width, int height) {
-        m_width = width;
-        m_frameH = height;
+    static int MaxHeightFor(int width, int frameHeight) {
+        if (width <= 0 || frameHeight <= 0) return 0;
+        // 两帧采集缓冲 + 两份画布（扩容或导出时重叠）。
+        const uint64_t rows = kPixelBudget / (2ull * width * sizeof(uint32_t));
+        if (rows < 2ull * frameHeight) return 0;
+        return static_cast<int>((std::min)(rows - frameHeight, static_cast<uint64_t>(kMaxHeight)));
+    }
+
+    void Reset() {
+        m_width = 0;
+        m_frameH = 0;
         m_height = 0;
+        m_heightLimit = 0;
         m_frameCount = 0;
         m_stickyTop = 0;
         m_stickyBottom = 0;
         m_stickyInitialized = false;
-        m_pixels.clear();
-        m_prevFrame.clear();
+        std::vector<uint32_t>().swap(m_pixels);
+        std::vector<uint32_t>().swap(m_prevFrame);
     }
 
     int Width() const { return m_width; }
     int Height() const { return m_height; }
     int FrameCount() const { return m_frameCount; }
     bool Empty() const { return m_pixels.empty() || m_width <= 0 || m_height <= 0; }
+    bool AtLimit() const { return m_frameCount > 0 && m_height >= m_heightLimit; }
     const std::vector<uint32_t>& Pixels() const { return m_pixels; }
 
     StitchResult AppendFrame(const uint32_t* framePixels, int w, int h, int* outDy = nullptr) {
@@ -45,17 +57,26 @@ public:
         if (!framePixels || w <= 0 || h <= 0) return StitchResult::MatchFailed;
 
         if (m_frameCount == 0) {
-            Reset(w, h);
+            const int limit = MaxHeightFor(w, h);
+            if (limit < h) return StitchResult::MaxHeightReached;
             size_t cnt = static_cast<size_t>(w) * h;
-            m_pixels.assign(framePixels, framePixels + cnt);
-            m_prevFrame.assign(framePixels, framePixels + cnt);
+            try {
+                m_pixels.assign(framePixels, framePixels + cnt);
+                m_prevFrame.assign(framePixels, framePixels + cnt);
+            } catch (const std::bad_alloc&) {
+                Reset();
+                return StitchResult::MaxHeightReached;
+            }
+            m_width = w;
+            m_frameH = h;
+            m_heightLimit = limit;
             m_height = h;
             m_frameCount = 1;
-            return StitchResult::FirstFrame;
+            return AtLimit() ? StitchResult::MaxHeightReached : StitchResult::FirstFrame;
         }
 
         if (w != m_width || h != m_frameH) return StitchResult::MatchFailed;
-        if (m_height >= kMaxHeight) return StitchResult::MaxHeightReached;
+        if (AtLimit()) return StitchResult::MaxHeightReached;
 
         // 水平有效匹配区间（避开左右边缘与右侧滚动条）
         int x0 = (std::min)(12, w / 12);
@@ -114,18 +135,8 @@ public:
             return StitchResult::MatchFailed;
         }
 
-        // 更新稳定固定栏高度
-        if (!m_stickyInitialized) {
-            m_stickyTop = useTop;
-            m_stickyBottom = useBot;
-            m_stickyInitialized = true;
-        } else {
-            m_stickyTop = useTop;
-            m_stickyBottom = useBot;
-        }
-
         // 4. 在重叠区中部寻找像素差异最小的接缝行，避免将上一帧底部的淡出阴影/分隔线带入长图中间
-        int maxAdd = kMaxHeight - m_height;
+        int maxAdd = m_heightLimit - m_height;
         if (maxAdd <= 0) {
             return StitchResult::MaxHeightReached;
         }
@@ -158,7 +169,18 @@ public:
 
         int addRows = (std::min)(bestDy, maxAdd);
         int newHeight = m_height + addRows;
-        m_pixels.resize(static_cast<size_t>(newHeight) * m_width);
+        const size_t count = static_cast<size_t>(newHeight) * m_width;
+        try {
+            if (count > m_pixels.capacity()) {
+                const size_t limit = static_cast<size_t>(m_heightLimit) * m_width;
+                const size_t growth = m_pixels.capacity() + m_pixels.capacity() / 2;
+                m_pixels.reserve((std::min)(limit, (std::max)(growth, count)));
+            }
+            m_pixels.resize(count);
+        } catch (const std::bad_alloc&) {
+            m_heightLimit = m_height;
+            return StitchResult::MaxHeightReached;
+        }
 
         // 从接缝行开始，用当前帧更清晰的内容覆盖旧帧底部区域并一直拷贝到帧底
         int copyRows = (std::min)(h - currSeamY, newHeight - canvasSeamY);
@@ -169,11 +191,14 @@ public:
         }
 
         m_height = newHeight;
-        m_prevFrame.assign(framePixels, framePixels + static_cast<size_t>(w) * h);
+        std::copy_n(framePixels, m_prevFrame.size(), m_prevFrame.data());
+        m_stickyTop = useTop;
+        m_stickyBottom = useBot;
+        m_stickyInitialized = true;
         ++m_frameCount;
         if (outDy) *outDy = addRows;
 
-        return (m_height >= kMaxHeight) ? StitchResult::MaxHeightReached : StitchResult::Stitched;
+        return AtLimit() ? StitchResult::MaxHeightReached : StitchResult::Stitched;
     }
 
     std::unique_ptr<Gdiplus::Bitmap> BuildBitmap() const {
@@ -401,6 +426,7 @@ private:
     int m_width = 0;
     int m_frameH = 0;
     int m_height = 0;
+    int m_heightLimit = 0;
     int m_frameCount = 0;
     int m_stickyTop = 0;
     int m_stickyBottom = 0;
@@ -437,7 +463,7 @@ public:
         Close();
         int w = RectWidth(screenRect);
         int h = RectHeight(screenRect);
-        if (w < 32 || h < 32) return false;
+        if (w < 32 || h < 32 || ScrollStitcher::MaxHeightFor(w, h) < h) return false;
 
         m_rect = screenRect;
         m_scale = (scale > 0.5f) ? scale : 1.0f;
@@ -445,9 +471,7 @@ public:
         m_noChangeCount = 0;
         m_flashTicks = 0;
         m_hoverBtn = -1;
-        m_statusNote = L"滚轮下滑或点自动";
-        m_stitcher.Reset(w, h);
-
+        m_statusNote = L"长截图准备中...";
         if (!InitCaptureBuffer(w, h)) {
             return false;
         }
@@ -483,6 +507,7 @@ public:
             m_borderWnds[i] = nullptr;
         }
         FreeCaptureBuffer();
+        m_stitcher.Reset();
         m_autoScroll = false;
     }
 
@@ -698,6 +723,7 @@ private:
     }
 
     StitchResult CaptureAndStitchOnce() {
+        if (m_stitcher.AtLimit()) return StitchResult::MaxHeightReached;
         if (!m_capDC || !m_capBits) return StitchResult::MatchFailed;
         int w = RectWidth(m_rect);
         int h = RectHeight(m_rect);
@@ -719,6 +745,9 @@ private:
         StitchResult res = m_stitcher.AppendFrame(raw, w, h, &dy);
         if (res == StitchResult::FirstFrame || res == StitchResult::Stitched) {
             m_noChangeCount = 0;
+            if (res == StitchResult::FirstFrame && !m_autoScroll) {
+                m_statusNote = L"滚轮下滑或点自动";
+            }
             if (res == StitchResult::Stitched) {
                 m_flashTicks = 1;
                 SetTimer(m_barWnd, TIMER_FLASH, 200, nullptr);
@@ -731,7 +760,8 @@ private:
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MaxHeightReached) {
             StopAutoScroll();
-            m_statusNote = L"已达上限，请保存/复制";
+            m_statusNote = m_stitcher.Empty() ? L"内存不足，请缩小选区" : L"已达上限，请保存/复制";
+            if (m_previewWnd) InvalidateRect(m_previewWnd, nullptr, FALSE);
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
         } else if (res == StitchResult::MatchFailed) {
             m_statusNote = L"拼接失败，请向上滚回上一段";
@@ -741,7 +771,7 @@ private:
     }
 
     void StartAutoScroll() {
-        if (m_autoScroll) return;
+        if (m_autoScroll || m_stitcher.AtLimit()) return;
         m_autoScroll = true;
         m_noChangeCount = 0;
         m_statusNote = L"自动滚动中...";
@@ -804,19 +834,22 @@ private:
 
     void FinishCopy() {
         StopAutoScroll();
-        auto bmp = m_stitcher.BuildBitmap();
-        if (!bmp) {
+        if (m_stitcher.Empty()) {
             m_statusNote = L"长图生成失败，可重试";
             if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
             return;
         }
-        if (CopyGdipBitmapToClipboard(m_barWnd, bmp.get())) {
+        const UINT width = m_stitcher.Width();
+        const UINT height = m_stitcher.Height();
+        const auto* pixels = reinterpret_cast<const uint8_t*>(m_stitcher.Pixels().data());
+        const auto stride = static_cast<std::ptrdiff_t>(width) * sizeof(uint32_t);
+        if (PublishClipboardBitmap(m_barWnd, CreateClipboardBitmap(width, height, pixels, stride))) {
             Close();
             return;
         }
         m_statusNote = L"复制失败，可重试或保存";
         if (m_barWnd) InvalidateRect(m_barWnd, nullptr, FALSE);
-        SaveBitmap(bmp.get());
+        FinishSave();
     }
 
     void FinishSave() {
@@ -910,7 +943,7 @@ private:
         if (m_stitcher.Height() > 0) {
             swprintf_s(infoBuf, L"%d×%d · %s", m_stitcher.Width(), m_stitcher.Height(), m_statusNote.c_str());
         } else {
-            swprintf_s(infoBuf, L"长截图准备中...");
+            swprintf_s(infoBuf, L"%s", m_statusNote.c_str());
         }
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");

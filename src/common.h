@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -260,34 +261,19 @@ inline bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     return hMem != nullptr;
 }
 
-inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
-    if (!bmp) return false;
-    UINT w = bmp->GetWidth();
-    UINT h = bmp->GetHeight();
-    if (w == 0 || h == 0) return false;
-
-    Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
-    Gdiplus::BitmapData bd = {};
-    if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
-        return false;
-    }
-
+inline HGLOBAL CreateClipboardBitmap(UINT w, UINT h, const uint8_t* pixels, std::ptrdiff_t stride) {
     // 使用标准自底向上 24bpp CF_DIB（所有 Windows 软件 100% 兼容，不会出现透明变黑）
     UINT stride24 = ((w * 3 + 3) & ~3u);
     size_t pixelBytes = static_cast<size_t>(stride24) * h;
     size_t totalBytes = sizeof(BITMAPINFOHEADER) + pixelBytes;
 
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
-    if (!hMem) {
-        bmp->UnlockBits(&bd);
-        return false;
-    }
+    if (!hMem) return nullptr;
 
     auto* dst = static_cast<uint8_t*>(GlobalLock(hMem));
     if (!dst) {
         GlobalFree(hMem);
-        bmp->UnlockBits(&bd);
-        return false;
+        return nullptr;
     }
     auto* hdr = reinterpret_cast<BITMAPINFOHEADER*>(dst);
     memset(hdr, 0, sizeof(BITMAPINFOHEADER));
@@ -300,9 +286,8 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     hdr->biSizeImage = static_cast<DWORD>(pixelBytes);
 
     uint8_t* dstPixels = dst + sizeof(BITMAPINFOHEADER);
-    const auto* srcBase = static_cast<const uint8_t*>(bd.Scan0);
     for (UINT y = 0; y < h; ++y) {
-        const uint8_t* srcRow = srcBase + static_cast<size_t>(h - 1 - y) * bd.Stride;
+        const uint8_t* srcRow = pixels + static_cast<std::ptrdiff_t>(h - 1 - y) * stride;
         uint8_t* dstRow = dstPixels + static_cast<size_t>(y) * stride24;
         for (UINT x = 0; x < w; ++x) {
             dstRow[x * 3 + 0] = srcRow[x * 4 + 0]; // B
@@ -314,8 +299,11 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     }
 
     GlobalUnlock(hMem);
-    bmp->UnlockBits(&bd);
+    return hMem;
+}
 
+inline bool PublishClipboardBitmap(HWND owner, HGLOBAL hMem) {
+    if (!hMem) return false;
     if (!OpenClipboard(owner)) {
         GlobalFree(hMem);
         return false;
@@ -327,6 +315,22 @@ inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
     }
     CloseClipboard();
     return true;
+}
+
+inline bool CopyGdipBitmapToClipboard(HWND owner, Gdiplus::Bitmap* bmp) {
+    if (!bmp) return false;
+    UINT w = bmp->GetWidth();
+    UINT h = bmp->GetHeight();
+    if (w == 0 || h == 0) return false;
+
+    Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    Gdiplus::BitmapData bd = {};
+    if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return false;
+    }
+    HGLOBAL bitmap = CreateClipboardBitmap(w, h, static_cast<const uint8_t*>(bd.Scan0), bd.Stride);
+    bmp->UnlockBits(&bd);
+    return PublishClipboardBitmap(owner, bitmap);
 }
 
 inline bool SaveGdipBitmapWithDialog(HWND owner, Gdiplus::Bitmap* bmp) {

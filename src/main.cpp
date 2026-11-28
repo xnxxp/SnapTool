@@ -514,6 +514,13 @@ int RunSelfTest(HINSTANCE hInst) {
                 }
             }
         }
+
+        // 宽选区遵守像素预算，结束后归还长图缓存。
+        if (snap::ScrollStitcher::MaxHeightFor(W, H) != snap::ScrollStitcher::kMaxHeight ||
+            snap::ScrollStitcher::MaxHeightFor(3840, 2160) != 6578 ||
+            snap::ScrollStitcher::MaxHeightFor(15360, 2160) != 0) return 30;
+        stitcher.Reset();
+        if (!stitcher.Empty() || stitcher.AtLimit() || stitcher.Pixels().capacity() != 0) return 31;
     }
 
     return 0;

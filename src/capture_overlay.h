@@ -479,6 +479,12 @@ private:
     void ActionStartScrollCapture() {
         CommitTextEdit();
         if (m_phase != Phase::Editing || RectWidth(m_selRect) < 32 || RectHeight(m_selRect) < 32) return;
+        if (ScrollStitcher::MaxHeightFor(RectWidth(m_selRect), RectHeight(m_selRect)) < RectHeight(m_selRect)) {
+            m_toastText = L"选区过大，请缩小后再截长图";
+            SetTimer(m_hwnd, 2, 2500, nullptr);
+            Redraw();
+            return;
+        }
         RECT screenRect = {
             m_screen.vx + m_selRect.left,
             m_screen.vy + m_selRect.top,
@@ -551,21 +557,124 @@ private:
     }
 
     // ============================================================
-    // 全屏双缓冲绘制
+    // 由 WM_PAINT 合并重绘请求。拖选时只刷新选区变化及相关控件。
     // ============================================================
     void Redraw() {
-        if (!m_hwnd || !m_backDC || !m_srcDC) return;
+        if (!m_hwnd) return;
         ComputeToolbarLayout();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 
-        // 1. 拷贝原始桌面底图
-        BitBlt(m_backDC, 0, 0, m_screen.vw, m_screen.vh, m_srcDC, 0, 0, SRCCOPY);
+    RECT ActiveRect() const {
+        return m_phase == Phase::Hovering ? m_hoverWinRect : m_selRect;
+    }
+
+    bool ShowsMagnifier() const {
+        return m_phase != Phase::Editing ||
+               (m_dragMode >= DragMode::ResizeTL && m_dragMode <= DragMode::ResizeL);
+    }
+
+    HMONITOR MonitorAt(POINT local) const {
+        return MonitorFromPoint({ m_screen.vx + local.x, m_screen.vy + local.y }, MONITOR_DEFAULTTONEAREST);
+    }
+
+    RECT BadgeRect(Gdiplus::Graphics& g, const RECT& selection, const wchar_t* label,
+                   const Gdiplus::Font& font) const {
+        Gdiplus::RectF measured;
+        g.MeasureString(label, -1, &font, Gdiplus::PointF(0, 0), &measured);
+        int w = static_cast<int>(measured.Width + 14 * m_scale);
+        int h = static_cast<int>(measured.Height + 6 * m_scale);
+        int x = (std::clamp)(static_cast<int>(selection.left), 6, (std::max)(6, m_screen.vw - w - 6));
+        int gap = static_cast<int>(6 * m_scale);
+        int y = selection.top - h - gap;
+        if (y < 6) y = selection.top + gap;
+        return { x, y, x + w, y + h };
+    }
+
+    void RedrawPointerMotion(POINT previousCursor, const RECT& previousSelection) {
+        if (!m_hwnd || !m_backDC) return;
+        if (previousCursor.x == m_cursorLocal.x && previousCursor.y == m_cursorLocal.y) return;
+        if (m_hoverBtnIdx >= 0 || ((m_phase == Phase::Hovering || !m_toastText.empty()) &&
+            MonitorAt(previousCursor) != MonitorAt(m_cursorLocal))) {
+            Redraw();
+            return;
+        }
+
+        const RECT selection = ActiveRect();
+        HRGN dirty = CreateRectRgn(0, 0, 0, 0);
+        HRGN part = CreateRectRgn(0, 0, 0, 0);
+        if (!dirty || !part) {
+            if (dirty) DeleteObject(dirty);
+            if (part) DeleteObject(part);
+            Redraw();
+            return;
+        }
+        auto add = [&](RECT r, int padding = 0) {
+            if (IsRectEmpty(&r)) return;
+            InflateRect(&r, padding, padding);
+            SetRectRgn(part, r.left, r.top, r.right, r.bottom);
+            CombineRgn(dirty, dirty, part, RGN_OR);
+        };
+
+        if (!EqualRect(&previousSelection, &selection)) {
+            // 更新遮罩状态改变的区域，保留未变的选区内部与桌面。
+            SetRectRgn(dirty, previousSelection.left, previousSelection.top, previousSelection.right, previousSelection.bottom);
+            SetRectRgn(part, selection.left, selection.top, selection.right, selection.bottom);
+            CombineRgn(dirty, dirty, part, RGN_XOR);
+
+            Gdiplus::Graphics g(m_backDC);
+            Gdiplus::FontFamily family(L"Segoe UI");
+            Gdiplus::Font font(&family, 12.0f * m_scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            const int edge = static_cast<int>(std::ceil(5 * m_scale)) + 2;
+            for (const RECT& r : { previousSelection, selection }) {
+                if (IsRectEmpty(&r)) continue;
+                add({ r.left - edge, r.top - edge, r.right + edge, r.top + edge });
+                add({ r.left - edge, r.bottom - edge, r.right + edge, r.bottom + edge });
+                add({ r.left - edge, r.top, r.left + edge, r.bottom });
+                add({ r.right - edge, r.top, r.right + edge, r.bottom });
+                wchar_t label[64] = {};
+                swprintf_s(label, L"%d × %d", RectWidth(r), RectHeight(r));
+                add(BadgeRect(g, r, label, font), 2);
+            }
+            if (m_phase == Phase::Editing) {
+                add(m_toolbarRect, 5);
+                add(m_subBarRect, 5);
+                ComputeToolbarLayout();
+                add(m_toolbarRect, 5);
+                add(m_subBarRect, 5);
+            }
+        }
+        if (ShowsMagnifier()) {
+            for (POINT pt : { previousCursor, m_cursorLocal }) {
+                RECT box = MagnifierRect(m_screen, pt, m_scale);
+                // 坐标文字可能超出放大格宽度，覆盖其绘制范围和阴影。
+                box.right = (std::max)(box.right, box.left + static_cast<LONG>(224 * m_scale));
+                add(box, 5);
+            }
+        }
+        InvalidateRgn(m_hwnd, dirty, FALSE);
+        DeleteObject(part);
+        DeleteObject(dirty);
+    }
+
+    void PaintBackBuffer(HRGN dirty, const RECT& bounds) {
+        if (SelectClipRgn(m_backDC, dirty) == ERROR) return;
+        BitBlt(m_backDC, bounds.left, bounds.top, RectWidth(bounds), RectHeight(bounds),
+               m_srcDC, bounds.left, bounds.top, SRCCOPY);
+        SelectClipRgn(m_backDC, nullptr);
 
         Gdiplus::Graphics g(m_backDC);
+        if (dirty) {
+            Gdiplus::Region paintRegion(dirty);
+            g.SetClip(&paintRegion);
+        }
+        g.SetClip(Gdiplus::Rect(bounds.left, bounds.top, RectWidth(bounds), RectHeight(bounds)),
+                  Gdiplus::CombineModeIntersect);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
         // 确定亮显区域（选区或悬停窗口）
-        RECT activeRect = (m_phase == Phase::Hovering) ? m_hoverWinRect : m_selRect;
+        RECT activeRect = ActiveRect();
         bool hasActive = (RectWidth(activeRect) > 0 && RectHeight(activeRect) > 0);
 
         // 2. 绘制半透明暗色遮罩（留空选区）
@@ -586,14 +695,16 @@ private:
 
         // 3. 在选区内部裁剪绘制全部标注 + 正在绘制的临时标注
         if (m_phase == Phase::Editing && hasActive) {
-            g.SetClip(Gdiplus::Rect(m_selRect.left, m_selRect.top, RectWidth(m_selRect), RectHeight(m_selRect)));
+            const auto clipState = g.Save();
+            g.SetClip(Gdiplus::Rect(m_selRect.left, m_selRect.top, RectWidth(m_selRect), RectHeight(m_selRect)),
+                      Gdiplus::CombineModeIntersect);
             for (const auto& a : m_annotations) {
                 DrawAnnotation(g, a, m_screen, 0, 0);
             }
             if (m_isDrawing) {
                 DrawAnnotation(g, m_currentDraw, m_screen, 0, 0);
             }
-            g.ResetClip();
+            g.Restore(clipState);
         }
 
         // 4. 选区边框 + 8 个调整手柄
@@ -622,14 +733,9 @@ private:
             swprintf_s(szText, L"%d × %d", RectWidth(activeRect), RectHeight(activeRect));
             Gdiplus::FontFamily ff(L"Segoe UI");
             Gdiplus::Font font(&ff, 12.0f * m_scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::RectF measure;
-            g.MeasureString(szText, -1, &font, Gdiplus::PointF(0, 0), &measure);
-            int badgeW = static_cast<int>(measure.Width + 14 * m_scale);
-            int badgeH = static_cast<int>(measure.Height + 6 * m_scale);
-            int bx = activeRect.left;
-            int by = activeRect.top - badgeH - static_cast<int>(6 * m_scale);
-            if (by < 6) by = activeRect.top + static_cast<int>(6 * m_scale);
-            bx = (std::max)(6, (std::min)(bx, m_screen.vw - badgeW - 6));
+            const RECT badge = BadgeRect(g, activeRect, szText, font);
+            const int badgeW = RectWidth(badge), badgeH = RectHeight(badge);
+            const int bx = badge.left, by = badge.top;
 
             Gdiplus::GraphicsPath bp;
             AddRoundedRectPath(bp, static_cast<float>(bx), static_cast<float>(by),
@@ -651,10 +757,7 @@ private:
         }
 
         // 6. 像素放大镜（悬停 / 拖拽选区 / 调整手柄时显示）
-        bool showMag = (m_phase == Phase::Hovering) ||
-                       (m_phase == Phase::Selecting) ||
-                       (m_dragMode >= DragMode::ResizeTL && m_dragMode <= DragMode::ResizeL);
-        if (showMag) {
+        if (ShowsMagnifier()) {
             DrawMagnifier(g, m_screen, m_cursorLocal, m_scale);
         }
 
@@ -665,17 +768,11 @@ private:
                 : L"拖拽框选区域  ·  单击选中窗口  ·  按 C 复制色值  ·  右键 / ESC 退出";
             DrawTopHintBanner(g, tip);
         }
-
-        // 一次性翻页到屏幕（零闪烁）
-        HDC hdc = GetDC(m_hwnd);
-        BitBlt(hdc, 0, 0, m_screen.vw, m_screen.vh, m_backDC, 0, 0, SRCCOPY);
-        ReleaseDC(m_hwnd, hdc);
     }
 
     void DrawTopHintBanner(Gdiplus::Graphics& g, const std::wstring& text) {
         // 定位到当前鼠标所在显示器的顶部居中
-        POINT screenCur = { m_screen.vx + m_cursorLocal.x, m_screen.vy + m_cursorLocal.y };
-        HMONITOR hMon = MonitorFromPoint(screenCur, MONITOR_DEFAULTTONEAREST);
+        HMONITOR hMon = MonitorAt(m_cursorLocal);
         MONITORINFO mi = {};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(hMon, &mi);
@@ -849,15 +946,22 @@ private:
                 return 1;
 
             case WM_PAINT: {
+                HRGN dirty = CreateRectRgn(0, 0, 0, 0);
+                int regionType = dirty ? GetUpdateRgn(m_hwnd, dirty, FALSE) : ERROR;
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(m_hwnd, &ps);
-                if (m_backDC) {
+                if (m_backDC && m_srcDC && !IsRectEmpty(&ps.rcPaint)) {
+                    if (regionType == ERROR && dirty) {
+                        SetRectRgn(dirty, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+                    }
+                    PaintBackBuffer(dirty, ps.rcPaint);
                     BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top,
                            ps.rcPaint.right - ps.rcPaint.left,
                            ps.rcPaint.bottom - ps.rcPaint.top,
                            m_backDC, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
                 }
                 EndPaint(m_hwnd, &ps);
+                if (dirty) DeleteObject(dirty);
                 return 0;
             }
 
@@ -876,11 +980,13 @@ private:
             }
 
             case WM_CAPTURECHANGED: {
+                const bool repaint = m_phase == Phase::Selecting || m_dragMode != DragMode::None || m_isDrawing;
                 if (m_phase == Phase::Selecting) {
                     m_phase = Phase::Hovering;
                 }
                 m_dragMode = DragMode::None;
                 m_isDrawing = false;
+                if (repaint) Redraw();
                 return 0;
             }
 
@@ -1023,17 +1129,19 @@ private:
 
             case WM_MOUSEMOVE: {
                 POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+                const POINT previousCursor = m_cursorLocal;
+                const RECT previousSelection = ActiveRect();
                 m_cursorLocal = pt;
 
                 if (m_phase == Phase::Hovering) {
                     UpdateHoverWindow(pt);
-                    Redraw();
+                    RedrawPointerMotion(previousCursor, previousSelection);
                     return 0;
                 }
 
                 if (m_phase == Phase::Selecting) {
                     m_selRect = NormalizeRect(m_selectAnchor, pt);
-                    Redraw();
+                    RedrawPointerMotion(previousCursor, previousSelection);
                     return 0;
                 }
 
@@ -1066,7 +1174,7 @@ private:
                                 m_selRect = nr;
                             }
                         }
-                        Redraw();
+                        RedrawPointerMotion(previousCursor, previousSelection);
                         return 0;
                     }
 

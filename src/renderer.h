@@ -255,15 +255,11 @@ inline void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, fl
 // ============================================================
 // 绘制像素级放大镜与取色器
 // ============================================================
-inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
-                          POINT cursorLocal, float scale) {
-    const int gridCount = 11; // 11x11 采样
-    const int cellPx = static_cast<int>(10 * scale);
-    const int viewW = gridCount * cellPx;
-    const int viewH = gridCount * cellPx;
-    const int infoH = static_cast<int>(44 * scale);
-    const int boxW = viewW;
-    const int boxH = viewH + infoH;
+inline constexpr int kMagnifierGridCount = 11;
+
+inline RECT MagnifierRect(const ScreenCaptureData& screen, POINT cursorLocal, float scale) {
+    const int boxW = kMagnifierGridCount * static_cast<int>(10 * scale);
+    const int boxH = boxW + static_cast<int>(44 * scale);
     const int offset = static_cast<int>(20 * scale);
 
     int bx = cursorLocal.x + offset;
@@ -272,6 +268,21 @@ inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
     if (by + boxH + 8 > screen.vh) by = cursorLocal.y - boxH - offset;
     bx = (std::max)(8, (std::min)(bx, screen.vw - boxW - 8));
     by = (std::max)(8, (std::min)(by, screen.vh - boxH - 8));
+    return { bx, by, bx + boxW, by + boxH };
+}
+
+inline void DrawMagnifier(Gdiplus::Graphics& g, const ScreenCaptureData& screen,
+                          POINT cursorLocal, float scale) {
+    const RECT box = MagnifierRect(screen, cursorLocal, scale);
+    const int bx = box.left;
+    const int by = box.top;
+    const int boxW = RectWidth(box);
+    const int boxH = RectHeight(box);
+    const int gridCount = kMagnifierGridCount;
+    const int cellPx = boxW / gridCount;
+    const int viewW = boxW;
+    const int viewH = boxW;
+    const int infoH = boxH - viewH;
 
     // 外框阴影
     Gdiplus::SolidBrush shadowBr(Gdiplus::Color(110, 0, 0, 0));
